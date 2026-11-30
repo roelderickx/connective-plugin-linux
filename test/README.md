@@ -45,21 +45,25 @@ Accepted values are `1`, `true`, `yes` and `on` (case-insensitive, surrounding
 whitespace is ignored). Any other value, including an unset variable, leaves
 logging off.
 
-`connective-backend.py` imports `safe_logging.py` from the same directory. Keep
-the two files together when moving or installing the backend.
+`connective-backend.py` is a single self-contained file; no companion module is
+needed.
 
-Even when debug logging is enabled, payloads are redacted by `safe_logging.py`:
+Even when debug logging is enabled, payloads are redacted before they are
+written:
 
-- values of `activationToken`, `hash`, `signature`, `data`, `pin`, `pincode`,
-  `token`, `challenge`, `key`, `secret` and `privatekey` become `<redacted>`;
+- values of `activationToken`, `data` and `signature` become `<redacted>`;
+- a `hash` is reduced to its length, e.g. `<hash:64>`, so the digest is not
+  exposed but its length stays available for troubleshooting;
 - nested objects and lists are redacted recursively;
 - payloads that are not valid JSON become `<unparseable message omitted>`, so
   a truncated request cannot leak data.
 
-Command names, reader names, error codes and validity flags are preserved. That
-is enough to troubleshoot the protocol without exposing identity or signature
-data. Exception text is still logged verbatim, so review a log before attaching
-it to a public bug report.
+Redaction happens inside the `log` function, so every native message (and any
+other diagnostic line) passes through the same gate. Command names, reader
+names, error codes and validity flags are preserved. That is enough to
+troubleshoot the protocol without exposing identity or signature data.
+Exception text is not a JSON payload and is still logged verbatim, so review a
+log before attaching it to a public bug report.
 
 The redaction rules have unit tests. Run them from the repository root with:
 

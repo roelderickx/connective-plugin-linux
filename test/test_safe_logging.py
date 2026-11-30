@@ -5,20 +5,26 @@ Run from the repository root with: python3 -m unittest discover -s test -v
 
 import json
 import os
-import sys
 import unittest
 from unittest.mock import patch
 
-# The module under test lives one directory above the test suite.
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Import the backend module without running main(). The backend pulls in
+# tkinter and pyscard at import time, which are available in the test env.
+import importlib.util
 
-from safe_logging import (  # noqa: E402
-    OMITTED,
-    REDACTED,
-    SENSITIVE_KEYS,
-    debug_enabled,
-    redact_native_message,
+BACKEND_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    'connective-backend.py',
 )
+_spec = importlib.util.spec_from_file_location('connective_backend', BACKEND_PATH)
+backend = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(backend)
+
+REDACTED = backend.REDACTED
+OMITTED = backend.OMITTED
+SENSITIVE_KEYS = backend.SENSITIVE_KEYS
+debug_enabled = backend.debug_enabled
+redact_native_message = backend.redact_native_message
 
 
 class DebugEnabledTests(unittest.TestCase):
@@ -43,13 +49,17 @@ class RedactionTests(unittest.TestCase):
             'cmd': 'COMPUTE_AUTHENTICATION',
             'reader': 'Alcor Micro AU9540 00 00',
             'activationToken': 'one-time-secret',
-            'hash': 'deadbeef',
         })
         result = json.loads(redact_native_message(payload))
         self.assertEqual(result['cmd'], 'COMPUTE_AUTHENTICATION')
         self.assertIn('Alcor', result['reader'])
         self.assertEqual(result['activationToken'], REDACTED)
-        self.assertEqual(result['hash'], REDACTED)
+
+    def test_hash_length_is_kept_but_value_is_dropped(self):
+        payload = json.dumps({'hash': 'deadbeef'})
+        result = json.loads(redact_native_message(payload))
+        self.assertEqual(result['hash'], '<hash:8>')
+        self.assertNotIn('deadbeef', redact_native_message(payload))
 
     def test_identity_and_signature_data_are_masked(self):
         payload = json.dumps({
@@ -68,14 +78,14 @@ class RedactionTests(unittest.TestCase):
 
     def test_nested_and_listed_values_are_redacted(self):
         payload = json.dumps({
-            'items': [{'token': 'abc', 'label': 'ok'}, {'hash': 'xyz'}],
-            'nested': {'PIN': '1234', 'available': True},
+            'items': [{'signature': 'abc', 'label': 'ok'}, {'data': 'xyz'}],
+            'nested': {'activationToken': '1234', 'available': True},
         })
         result = json.loads(redact_native_message(payload))
-        self.assertEqual(result['items'][0]['token'], REDACTED)
+        self.assertEqual(result['items'][0]['signature'], REDACTED)
         self.assertEqual(result['items'][0]['label'], 'ok')
-        self.assertEqual(result['items'][1]['hash'], REDACTED)
-        self.assertEqual(result['nested']['PIN'], REDACTED)
+        self.assertEqual(result['items'][1]['data'], REDACTED)
+        self.assertEqual(result['nested']['activationToken'], REDACTED)
         self.assertTrue(result['nested']['available'])
 
     def test_unparseable_payload_is_not_echoed(self):
@@ -92,6 +102,35 @@ class RedactionTests(unittest.TestCase):
         output = redact_native_message(payload)
         self.assertNotIn('FACEFEED', output)
         self.assertNotIn('s3cr3t', output)
+
+
+class LogFunctionTests(unittest.TestCase):
+    def _capture(self, message, env):
+        import io
+        buf = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), patch.object(backend.sys, 'stderr', buf):
+            backend.log(message)
+        return buf.getvalue()
+
+    def test_nothing_is_logged_by_default(self):
+        self.assertEqual(self._capture('IN {"cmd": "GET_INFO"}', {}), '')
+
+    def test_in_payload_is_redacted(self):
+        out = self._capture('IN {"activationToken": "s3cr3t", "cmd": "GET_INFO"}',
+                            {'CONNECTIVE_DEBUG': '1'})
+        self.assertIn('<redacted>', out)
+        self.assertNotIn('s3cr3t', out)
+        self.assertTrue(out.startswith('IN '))
+
+    def test_out_payload_is_redacted(self):
+        out = self._capture('OUT {"data": "FACEFEED"}', {'CONNECTIVE_DEBUG': '1'})
+        self.assertIn('<redacted>', out)
+        self.assertNotIn('FACEFEED', out)
+        self.assertTrue(out.startswith('OUT '))
+
+    def test_plain_text_is_written_verbatim(self):
+        out = self._capture('Card applet version: 1a', {'CONNECTIVE_DEBUG': '1'})
+        self.assertEqual(out, 'Card applet version: 1a\n')
 
 
 if __name__ == '__main__':

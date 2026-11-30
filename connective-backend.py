@@ -2,6 +2,7 @@
 
 # -*- coding: utf-8 -*-
 
+import os
 import sys
 import struct
 import json
@@ -15,9 +16,54 @@ import smartcard
 import smartcard.util
 import smartcard.System
 
-from safe_logging import debug_enabled, redact_native_message
-
 MAX_PIN_LENGTH = 12
+
+# Native messaging payloads can contain eID file contents (identity data),
+# activation tokens and signature material, and the browser may retain the
+# host's stderr in its logs. Diagnostics are therefore opt-in (CONNECTIVE_DEBUG)
+# and redacted before they are written.
+SENSITIVE_KEYS = frozenset({'activationtoken', 'data', 'signature'})
+REDACTED = '<redacted>'
+OMITTED = '<unparseable message omitted>'
+TRUTHY = {'1', 'true', 'yes', 'on'}
+
+
+def debug_enabled():
+    """Return True only when the user explicitly opts in via CONNECTIVE_DEBUG."""
+    return os.environ.get('CONNECTIVE_DEBUG', '').strip().lower() in TRUTHY
+
+
+def _redact(value):
+    """Recursively replace sensitive values while keeping the message shape."""
+    if isinstance(value, dict):
+        redacted = {}
+        for key, item in value.items():
+            name = str(key).strip().lower()
+            if name in SENSITIVE_KEYS:
+                redacted[key] = REDACTED
+            elif name == 'hash' and isinstance(item, str):
+                # The digest itself may be sensitive, but its length is useful
+                # to troubleshoot; keep the length and drop the value.
+                redacted[key] = '<hash:%d>' % len(item)
+            else:
+                redacted[key] = _redact(item)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [_redact(item) for item in value]
+    return value
+
+
+def redact_native_message(text):
+    """Return a loggable representation of a native messaging JSON payload.
+
+    Unparseable input is replaced by a placeholder instead of being echoed:
+    a truncated request may still contain identity data.
+    """
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return OMITTED
+    return json.dumps(_redact(payload), sort_keys=True)
 
 # To Use the Numpad pincode entry style set the parameter below to False Original backend.
 # To Use the input box pincode entry style set this parameter to True.
@@ -827,10 +873,22 @@ class Parameters:
 def log(message):
     """Write a diagnostic line to stderr, only when explicitly enabled.
 
-    Callers pass already redacted payloads; see safe_logging.py.
+    Native messaging payloads are redacted here, so callers pass the raw
+    request/response (optionally prefixed with 'IN ' or 'OUT '). Text that is
+    not a JSON payload, such as exception messages, is written verbatim.
     """
-    if debug_enabled():
-        sys.stderr.write(message + '\n')
+    if not debug_enabled():
+        return
+    prefix = ''
+    body = message
+    for candidate in ('IN ', 'OUT '):
+        if body.startswith(candidate):
+            prefix = candidate
+            body = body[len(candidate):]
+            break
+    if prefix:
+        body = redact_native_message(body)
+    sys.stderr.write(prefix + body + '\n')
 
 
 def read_native_message():
@@ -841,13 +899,13 @@ def read_native_message():
 
     text_length = struct.unpack('@I', text_length_bytes)[0]
     text = str(sys.stdin.buffer.read(text_length), 'utf-8')
-    log('IN ' + redact_native_message(text))
+    log('IN ' + text)
 
     return text
 
 
 def send_native_message(response):
-    log('OUT ' + redact_native_message(response))
+    log('OUT ' + response)
     response_bytes = bytes(response, 'utf-8')
     sys.stdout.buffer.write(struct.pack('@I', len(response_bytes)))
     sys.stdout.buffer.write(response_bytes)
